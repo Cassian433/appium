@@ -82,6 +82,12 @@ Then, if you run `npx appium` inside your project, Appium will detect that it is
 the project, and will load the XCUITest driver which is also listed as a dev dependency for the
 project.
 
+In a monorepo, declare Appium and the extensions in the workspace that uses them. Run
+`npx appium driver list --installed` or `npx appium plugin list --installed` from that workspace.
+Appium also finds dependencies, dev dependencies and optional dependencies that the package manager
+hoisted to an ancestor's `node_modules`. It only looks up packages declared by the selected project.
+If two packages provide the same extension name, a local installation takes precedence.
+
 This strategy is *only* recommended if you are already using `npm` for your project.
 Otherwise, it is recommended that you use Appium's Extension CLI and, if necessary, adjust
 `APPIUM_HOME` to change the location of stored extensions.

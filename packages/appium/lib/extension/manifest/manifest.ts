@@ -1,7 +1,8 @@
+import {findPackageJSON} from 'node:module';
 import path from 'node:path';
 
 import {fs, util} from '@appium/support';
-import type {DriverType, ExtensionType, PluginType} from '@appium/types';
+import type {DriverType, ExtensionType, PackageJson, PluginType} from '@appium/types';
 import type {ExtManifest, ExtPackageJson, ExtRecord, InternalMetadata, ManifestData} from 'appium/types/index.js';
 import {asyncmap} from 'asyncbox';
 import * as YAML from 'yaml';
@@ -42,6 +43,8 @@ export class Manifest {
   static getInstance = util.memoize((appiumHome: string): Manifest => new Manifest(appiumHome));
 
   #data!: ManifestData;
+  // Track entries by identity so replacing one with an explicit installation still persists it.
+  readonly #hoisted = new WeakSet<object>();
   readonly #appiumHome: string;
   #manifestPath: string | undefined = undefined;
   #writing: Promise<boolean> | undefined;
@@ -158,6 +161,9 @@ export class Manifest {
       if (shouldWrite) {
         await this.write();
       }
+      if (hasAppiumDependency) {
+        await this.#loadHoistedExtensions();
+      }
     })();
 
     try {
@@ -191,7 +197,8 @@ export class Manifest {
         );
       }
       try {
-        await fs.writeFile(manifestPathResolved, YAML.stringify(this.#data), 'utf8');
+        const yaml = YAML.stringify(this.#data, (_key, value) => (this.#hoisted.has(value) ? undefined : value));
+        await fs.writeFile(manifestPathResolved, yaml, 'utf8');
         return true;
       } catch (err: any) {
         throw new Error(
@@ -340,6 +347,41 @@ export class Manifest {
     }
   }
 
+  // A workspace install can change without touching the project's package.json or local manifest.
+  // Resolve only direct dependencies, never all the packages belonging to sibling workspaces.
+  async #loadHoistedExtensions(): Promise<void> {
+    const projectPath = path.join(this.appiumHome, 'package.json');
+    let project: PackageJson;
+    try {
+      project = JSON.parse(await fs.readFile(projectPath, 'utf8'));
+    } catch {
+      return;
+    }
+    // hasAppiumDependency also checks ancestors. Only the selected project can opt in.
+    if (!(project?.dependencies?.appium ?? project?.devDependencies?.appium ?? project?.peerDependencies?.appium)) {
+      return;
+    }
+    const names = Object.keys({...project.dependencies, ...project.devDependencies, ...project.optionalDependencies});
+    const packages = await asyncmap(names, (name) => readHoistedPackage(this.appiumHome, name), {
+      concurrency: MAX_CONCURRENT_FS_TASKS,
+    });
+
+    // Local installs win, then the first declaration, regardless of filesystem completion order.
+    for (const entry of packages) {
+      if (!entry) {
+        continue;
+      }
+      const {pkg, filepath} = entry;
+      const [extensions, name] = isDriver(pkg)
+        ? ([this.#data.drivers, pkg.appium.driverName] as const)
+        : ([this.#data.plugins, pkg.appium.pluginName] as const);
+      if (!Object.hasOwn(extensions, name)) {
+        this.addExtensionFromPackage(pkg, filepath);
+        this.#hoisted.add(extensions[name]);
+      }
+    }
+  }
+
   async #setManifestPath(): Promise<string> {
     if (!this.#manifestPath) {
       const resolved = await resolveManifestPath(this.#appiumHome);
@@ -353,6 +395,26 @@ export class Manifest {
     }
 
     return this.#manifestPath;
+  }
+}
+
+/** Resolve a declared package without requiring it to export package.json or a CommonJS entry point. */
+async function readHoistedPackage(home: string, name: string) {
+  // findPackageJSON also accepts paths and URLs. Only look up bare package names.
+  if (name === 'appium' || !/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(name)) {
+    return;
+  }
+  try {
+    const filepath = findPackageJSON(name, path.join(home, 'package.json'));
+    if (!filepath || filepath === path.join(home, 'node_modules', name, 'package.json')) {
+      return;
+    }
+    const pkg: unknown = JSON.parse(await fs.readFile(filepath, 'utf8'));
+    if ((isDriver(pkg) || isPlugin(pkg)) && pkg.name === name) {
+      return {pkg, filepath};
+    }
+  } catch {
+    // Missing optional dependencies and invalid packages are not extensions.
   }
 }
 
